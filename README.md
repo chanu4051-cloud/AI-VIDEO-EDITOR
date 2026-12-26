@@ -1,1 +1,4 @@
 # AI-VIDEO-EDITOR
+REFERENCES/gitkeep
+RAW/gitkeep
+EXPORTS/gitkeep

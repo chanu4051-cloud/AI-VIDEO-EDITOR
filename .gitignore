@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.hyperframes/
+renders/
+*.tmp
+.DS_Store
+
+# Exclude the 129 MB documentation media cache from git history;
+# reinstall anytime with `npx skills add heygen-com/hyperframes`.
+.agents/skills/hyperframes-docs/
+.claude/skills/hyperframes-docs

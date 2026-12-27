@@ -692,6 +692,32 @@ def clean_word_text(text: str) -> str:
     return cleaned
 
 
+def extract_audio_wav(video_path: Path, wav_path: Path) -> Path:
+    """Extract a 16kHz mono PCM WAV file from a video using FFmpeg."""
+    wav_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(video_path),
+        "-vn",
+        "-acodec", "pcm_s16le",
+        "-ar", "16000",
+        "-ac", "1",
+        str(wav_path),
+    ]
+    run_cmd(cmd, check=True)
+    return wav_path
+
+
+def _load_pcm16_wav_as_float32(wav_path: Path) -> Any:
+    """Load a 16kHz mono PCM16 WAV into a float32 NumPy array (bypasses PyAV)."""
+    import wave
+    import numpy as np
+
+    with wave.open(str(wav_path), "rb") as wf:
+        raw_pcm = wf.readframes(wf.getnframes())
+    return np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
+
+
 def transcribe_video(
     model: Any,
     media: MediaInfo,
@@ -702,45 +728,67 @@ def transcribe_video(
         return []
 
     trailing_silence = detect_trailing_silence_start(media.path, media.duration)
-    segments, info = model.transcribe(
-        str(media.path),
-        word_timestamps=True,
-        vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 300},
-    )
-    log.info(
-        "  Detected language=%s (prob=%.2f) for %s",
-        getattr(info, "language", "?"),
-        getattr(info, "language_probability", 0.0),
-        media.path.name,
-    )
-
     tokens: list[WordToken] = []
     word_idx = 0
-    for seg in segments:
-        if not getattr(seg, "words", None):
-            continue
-        for w in seg.words:
-            raw_text = clean_word_text(getattr(w, "word", ""))
-            if not raw_text:
+
+    with tempfile.TemporaryDirectory(prefix="ai_editor_audio_") as audio_tmp:
+        wav_path = extract_audio_wav(media.path, Path(audio_tmp) / "audio_16k_mono.wav")
+        log.info("  Extracted 16kHz mono WAV for transcription: %s", wav_path.name)
+
+        try:
+            segments, info = model.transcribe(
+                str(wav_path),
+                word_timestamps=True,
+                vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 300},
+            )
+        except TypeError as exc:
+            if "metadata_errors" not in str(exc):
+                raise
+            log.warning(
+                "  PyAV rejected `metadata_errors`; falling back to direct PCM WAV decode "
+                "(pin `av<14.0.0` in Colab to avoid this warning)."
+            )
+            audio_array = _load_pcm16_wav_as_float32(wav_path)
+            segments, info = model.transcribe(
+                audio_array,
+                word_timestamps=True,
+                vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 300},
+            )
+
+        log.info(
+            "  Detected language=%s (prob=%.2f) for %s",
+            getattr(info, "language", "?"),
+            getattr(info, "language_probability", 0.0),
+            media.path.name,
+        )
+
+        # Consume the lazy segments generator inside the temp dir context so wav_path stays valid.
+        for seg in segments:
+            if not getattr(seg, "words", None):
                 continue
-            start = max(0.0, float(w.start))
-            end = min(media.duration, max(start + 0.04, float(w.end)))
-            # Drop Whisper hallucinations occurring inside trailing silence
-            if trailing_silence is not None and start >= trailing_silence + 0.15:
-                continue
-            # Ensure a single word per timed entry per HyperFrames captions.md
-            parts = raw_text.split()
-            if len(parts) == 1:
-                tokens.append(WordToken(id=f"w{word_idx}", text=parts[0], start=start, end=end))
-                word_idx += 1
-            else:
-                step = (end - start) / len(parts)
-                for p_i, part in enumerate(parts):
-                    p_start = start + p_i * step
-                    p_end = p_start + max(0.04, step)
-                    tokens.append(WordToken(id=f"w{word_idx}", text=part, start=p_start, end=p_end))
+            for w in seg.words:
+                raw_text = clean_word_text(getattr(w, "word", ""))
+                if not raw_text:
+                    continue
+                start = max(0.0, float(w.start))
+                end = min(media.duration, max(start + 0.04, float(w.end)))
+                # Drop Whisper hallucinations occurring inside trailing silence
+                if trailing_silence is not None and start >= trailing_silence + 0.15:
+                    continue
+                # Ensure a single word per timed entry per HyperFrames captions.md
+                parts = raw_text.split()
+                if len(parts) == 1:
+                    tokens.append(WordToken(id=f"w{word_idx}", text=parts[0], start=start, end=end))
                     word_idx += 1
+                else:
+                    step = (end - start) / len(parts)
+                    for p_i, part in enumerate(parts):
+                        p_start = start + p_i * step
+                        p_end = p_start + max(0.04, step)
+                        tokens.append(WordToken(id=f"w{word_idx}", text=part, start=p_start, end=p_end))
+                        word_idx += 1
 
     log.info("  Extracted %d word-level timestamp token(s).", len(tokens))
     return tokens
